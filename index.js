@@ -1307,7 +1307,7 @@ const RUBIKA_WEBHOOK = "/rubika-endpoint";
 const USER_MAPPING = (() => { try { return JSON.parse(typeof USER_MAPPING_JSON !== 'undefined' ? USER_MAPPING_JSON : '{}'); } catch { return {}; } })();
 
 const TELEGRAM_MAX_DOWNLOAD = 20 * 1024 * 1024; // Telegram hard limit: 20 MB
-const CHUNK_SIZE = 48 * 1024 * 1024;            // Bale accepts ~50 MB documents; stay under it
+const CHUNK_SIZE = 20 * 1024 * 1024;            // Split above 20 MB (owner preference)
 const URL_REGEX = /https?:\/\/[^\s]+/i;
 
 // ==================== Event Listener ====================
