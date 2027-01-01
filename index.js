@@ -920,6 +920,11 @@ fileInput.addEventListener('change', e => handleFiles([...e.target.files]));
 const CHUNK_PATTERN = /^(.+)\\.part(\\d+)of(\\d+)(\\.\\w+)?$/i;
 
 function parseChunkName(filename) {
+  const split = filename.match(/^(.+\.[^.]+)\.(\d{3})$/);
+  if (split) {
+    const dot = split[1].lastIndexOf('.');
+    return { baseName: split[1].slice(0, dot), partNum: parseInt(split[2]), totalParts: null, ext: split[1].slice(dot) };
+  }
   const m = filename.match(CHUNK_PATTERN);
   if (!m) return null;
   return {
@@ -1694,7 +1699,7 @@ async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${baseName}.part${i + 1}of${totalChunks}${ext}`;
+    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
 
     await sendBaleMessage(baleUserId, `📤 ارسال بخش ${i + 1} از ${totalChunks} (${formatSize(chunk.byteLength)})...`);
 
@@ -1709,8 +1714,7 @@ async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
   if (allOk) {
     await sendBaleMessage(baleUserId,
       `✅ همه ${totalChunks} بخش با موفقیت ارسال شدند!\n\n` +
-      `ℹ️ برای ترکیب فایل‌ها از ابزار وب یا دستور زیر استفاده کنید:\n` +
-      `\`cat ${baseName}.part*of${totalChunks}${ext} > ${fileName}\``
+      `ℹ️ هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName}.001 بزنید و استخراج کنید؛ خودش بخش‌ها را می‌چسباند و رمز می‌خواهد.`
     );
   }
 }
@@ -1813,7 +1817,7 @@ async function sendBufferToRubikaInChunks(senderId, rubikaRecipient, buffer, fil
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${baseName}.part${i + 1}of${totalChunks}${ext}`;
+    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
 
     if (senderId) await sendTelegramMessage(senderId, null, `📤 ارسال به روبیکا: بخش ${i + 1} از ${totalChunks}...`);
 
@@ -2059,7 +2063,7 @@ async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName,
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${baseName}.part${i + 1}of${totalChunks}${ext}`;
+    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
 
     await sendTelegramMessage(senderId, null, `📤 ارسال بخش ${i + 1} از ${totalChunks} (${formatSize(chunk.byteLength)})...`);
 
@@ -2074,8 +2078,7 @@ async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName,
   if (allOk) {
     await sendTelegramMessage(senderId, null,
       `✅ همه ${totalChunks} بخش با موفقیت ارسال شدند!\n\n` +
-      `ℹ️ برای ترکیب از ابزار وب یا دستور زیر استفاده کنید:\n` +
-      `\`cat ${baseName}.part*of${totalChunks}${ext} > ${fileName}\``
+      `ℹ️ در بله هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName}.001 بزنید و استخراج کنید.`
     );
   }
 }
