@@ -1542,6 +1542,7 @@ async function cobaltResolve(url) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({ url, videoQuality: '1080', filenameStyle: 'basic' }),
+        signal: AbortSignal.timeout(25000),
       });
       const j = await r.json().catch(() => null);
       if (!j) continue;
@@ -1566,7 +1567,7 @@ function nameFromResponse(url, response) {
 }
 
 async function fetchAsFile(url, depth = 0) {
-  const response = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36' } });
+  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(120000), headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36' } });
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const ct = (response.headers.get('Content-Type') || '').toLowerCase();
   if (ct.includes('text/html')) {
