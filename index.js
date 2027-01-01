@@ -1308,15 +1308,44 @@ const URL_REGEX = /https?:\/\/[^\s]+/i;
 // ==================== Event Listener ====================
 
 addEventListener('fetch', event => {
-  event.respondWith(handleRequest(event.request));
+  event.respondWith(handleRequest(event.request, event));
 });
 
-async function handleRequest(request) {
+// Webhook dedupe: Telegram/Bale retry when processing takes long; answer
+// immediately and work in waitUntil, and ignore already-seen update ids.
+const SEEN_UPDATES = new Map();
+function alreadySeen(key) {
+  if (!key) return false;
+  const now = Date.now();
+  for (const [k, t] of SEEN_UPDATES) if (now - t > 3600000) SEEN_UPDATES.delete(k);
+  if (SEEN_UPDATES.has(key)) return true;
+  SEEN_UPDATES.set(key, now);
+  return false;
+}
+
+async function handleRequest(request, event) {
   const url = new URL(request.url);
 
-  if (url.pathname === BOT_WEBHOOK) return handleWebhook(request);
-  if (url.pathname === BALE_WEBHOOK) return handleBaleWebhook(request);
-  if (url.pathname === RUBIKA_WEBHOOK) return handleRubikaWebhook(request);
+  if (url.pathname === BOT_WEBHOOK || url.pathname === BALE_WEBHOOK || url.pathname === RUBIKA_WEBHOOK) {
+    const body = await request.text();
+    let update = null;
+    try { update = JSON.parse(body); } catch {}
+    const msg = update && (update.message || (update.update && update.update.new_message));
+    const key = url.pathname + ':' + ((update && update.update_id) ||
+      (msg && ((msg.chat && msg.chat.id) || msg.sender_id || '') + ':' + (msg.message_id || msg.id || (msg.date || '') + ':' + (msg.text || ''))));
+    if (alreadySeen(key)) return new Response('OK');
+    const work = (async () => {
+      try {
+        if (url.pathname === BOT_WEBHOOK) { if (update && update.message) await processMessage(update.message); }
+        else if (url.pathname === BALE_WEBHOOK) { if (update && update.message) await processBaleMessage(update.message); }
+        else if (update && update.update && update.update.new_message) {
+          await processRubikaMessage(String(update.update.chat_id || update.update.new_message.sender_id), update.update.new_message);
+        }
+      } catch (e) { console.error('webhook processing error:', e); }
+    })();
+    if (event && event.waitUntil) event.waitUntil(work); else await work;
+    return new Response('OK');
+  }
   if (url.pathname === '/registerWebhook') return registerWebhook(request);
   if (url.pathname === '/registerBaleWebhook') return registerBaleWebhook(request);
   if (url.pathname === '/registerRubikaWebhook') return registerRubikaWebhook(request);
