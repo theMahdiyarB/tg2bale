@@ -1699,7 +1699,7 @@ async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
+    const chunkName = i === totalChunks - 1 ? fileName : `${baseName}.z${String(i + 1).padStart(2, '0')}`;
 
     await sendBaleMessage(baleUserId, `📤 ارسال بخش ${i + 1} از ${totalChunks} (${formatSize(chunk.byteLength)})...`);
 
@@ -1714,7 +1714,7 @@ async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
   if (allOk) {
     await sendBaleMessage(baleUserId,
       `✅ همه ${totalChunks} بخش با موفقیت ارسال شدند!\n\n` +
-      `ℹ️ هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName}.001 بزنید و استخراج کنید؛ خودش بخش‌ها را می‌چسباند و رمز می‌خواهد.`
+      `ℹ️ هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName} (بخش آخر) بزنید و استخراج کنید؛ بخش‌های .z01 کنارش باشند، خودش می‌چسباند و رمز می‌خواهد.`
     );
   }
 }
@@ -1817,7 +1817,7 @@ async function sendBufferToRubikaInChunks(senderId, rubikaRecipient, buffer, fil
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
+    const chunkName = i === totalChunks - 1 ? fileName : `${baseName}.z${String(i + 1).padStart(2, '0')}`;
 
     if (senderId) await sendTelegramMessage(senderId, null, `📤 ارسال به روبیکا: بخش ${i + 1} از ${totalChunks}...`);
 
@@ -2063,7 +2063,7 @@ async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName,
     const start = i * CHUNK_SIZE;
     const end = Math.min(start + CHUNK_SIZE, totalSize);
     const chunk = buffer.slice(start, end);
-    const chunkName = `${fileName}.${String(i + 1).padStart(3, '0')}`;
+    const chunkName = i === totalChunks - 1 ? fileName : `${baseName}.z${String(i + 1).padStart(2, '0')}`;
 
     await sendTelegramMessage(senderId, null, `📤 ارسال بخش ${i + 1} از ${totalChunks} (${formatSize(chunk.byteLength)})...`);
 
@@ -2078,7 +2078,7 @@ async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName,
   if (allOk) {
     await sendTelegramMessage(senderId, null,
       `✅ همه ${totalChunks} بخش با موفقیت ارسال شدند!\n\n` +
-      `ℹ️ در بله هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName}.001 بزنید و استخراج کنید.`
+      `ℹ️ در بله هر ${totalChunks} بخش را دانلود کنید و در ZArchiver روی ${fileName} (بخش آخر) بزنید و استخراج کنید؛ بخش‌های .z01 کنارش باشند.`
     );
   }
 }
