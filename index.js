@@ -1288,21 +1288,18 @@ window.addEventListener('beforeunload', () => {
 
 // ==================== Configuration ====================
 
-const BOT_TOKEN = "ENTER_YOUR_TELEGRAM_BOT_TOKEN";
-const BALE_BOT_TOKEN = "ENTER_YOUR_BALE_BOT_TOKEN";
-const RUBIKA_BOT_TOKEN = "ENTER_YOUR_RUBIKA_BOT_TOKEN";
+// Secrets come from Worker bindings (wrangler secret / dashboard), never hardcoded.
+const BOT_TOKEN = typeof TELEGRAM_BOT_TOKEN !== 'undefined' ? TELEGRAM_BOT_TOKEN : '';
+const BALE_TOKEN = typeof BALE_BOT_TOKEN !== 'undefined' ? BALE_BOT_TOKEN : '';
+const RUBIKA_TOKEN = typeof RUBIKA_BOT_TOKEN !== 'undefined' ? RUBIKA_BOT_TOKEN : '';
+const FILE_PASSWORD = typeof FILE_PASSWORD_SECRET !== 'undefined' ? FILE_PASSWORD_SECRET : '';
 const BOT_WEBHOOK = "/endpoint";
 const BALE_WEBHOOK = "/bale-endpoint";
 const RUBIKA_WEBHOOK = "/rubika-endpoint";
 
 // User Mapping: Telegram Sender → { bale, rubika } recipients
 // Both bale and rubika are optional — include only the ones you need.
-const USER_MAPPING = {
-  "TELEGRAM_USER_ID": {
-    bale: "BALE_USER_ID",
-    rubika: "RUBIKA_CHAT_ID", // remove this line if not using Rubika
-  },
-};
+const USER_MAPPING = (() => { try { return JSON.parse(typeof USER_MAPPING_JSON !== 'undefined' ? USER_MAPPING_JSON : '{}'); } catch { return {}; } })();
 
 const TELEGRAM_MAX_DOWNLOAD = 20 * 1024 * 1024; // Telegram hard limit: 20 MB
 const CHUNK_SIZE = 19 * 1024 * 1024;            // Each chunk sent to Bale: 19 MB
@@ -1375,7 +1372,7 @@ async function registerBaleWebhook(request) {
   const url = new URL(request.url);
   const webhookUrl = `${url.protocol}//${url.hostname}${BALE_WEBHOOK}`;
 
-  const response = await fetch(`https://tapi.bale.ai/bot${BALE_BOT_TOKEN}/setWebhook`, {
+  const response = await fetch(`https://tapi.bale.ai/bot${BALE_TOKEN}/setWebhook`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: webhookUrl })
@@ -1438,7 +1435,7 @@ async function processMessage(message) {
   const mapping = USER_MAPPING[userId];
 
   if (!mapping) {
-    await sendTelegramMessage(userId, message.message_id, '❌ شما مجاز به استفاده از این ربات نیستید.');
+    await sendTelegramMessage(userId, message.message_id, `❌ شما مجاز به استفاده از این ربات نیستید.\nشناسه شما: ${userId}`);
     return;
   }
 
@@ -1494,7 +1491,7 @@ async function processBaleMessage(message) {
 
   // Only accept messages from known Bale recipients
   if (!BALE_TO_TG[baleUserId]) {
-    await sendBaleMessage(baleUserId, '❌ شما مجاز به استفاده از این ربات نیستید.');
+    await sendBaleMessage(baleUserId, `❌ شما مجاز به استفاده از این ربات نیستید.\nشناسه بله شما: ${baleUserId}`);
     return;
   }
 
@@ -1523,65 +1520,129 @@ async function processBaleMessage(message) {
   await sendBaleMessage(baleUserId, '❌ لطفاً یک لینک دانلود مستقیم ارسال کنید.');
 }
 
+
+// ==================== Link Resolver (any-link download) ====================
+// Social/page links are not files: resolve them to real media first.
+// Cobalt community instances extract media from Instagram, TikTok, X,
+// Facebook, YouTube, Reddit, etc. Direct file links pass through.
+// HTML pages: try og:video / twitter:player:stream / <video src> / og:image.
+// If nothing resolves, throw instead of sending the HTML page as a "file".
+const COBALT_INSTANCES = [
+  'https://api.cobalt.liubquanti.click',
+  'https://rue-cobalt.xenon.zone',
+  'https://cobaltapi.kittycat.boo',
+  'https://cobaltapi.squair.xyz',
+];
+const SOCIAL_HOSTS = /(^|\.)(instagram\.com|facebook\.com|fb\.watch|tiktok\.com|twitter\.com|x\.com|youtube\.com|youtu\.be|reddit\.com|vimeo\.com|twitch\.tv|pinterest\.[a-z.]+|soundcloud\.com|bilibili\.com|dailymotion\.com|bsky\.app|tumblr\.com|streamable\.com|loom\.com|ok\.ru|rutube\.ru|vk\.com|snapchat\.com)$/i;
+
+async function cobaltResolve(url) {
+  for (const inst of COBALT_INSTANCES) {
+    try {
+      const r = await fetch(inst + '/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ url, videoQuality: '1080', filenameStyle: 'basic' }),
+      });
+      const j = await r.json().catch(() => null);
+      if (!j) continue;
+      if ((j.status === 'redirect' || j.status === 'tunnel') && j.url)
+        return [{ url: j.url, fileName: j.filename || null }];
+      if (j.status === 'picker' && Array.isArray(j.picker) && j.picker.length)
+        return j.picker.slice(0, 10).map(i => ({ url: i.url, fileName: null }));
+    } catch (e) { /* try next instance */ }
+  }
+  return null;
+}
+
+function nameFromResponse(url, response) {
+  const disp = response.headers.get('Content-Disposition') || '';
+  const m = disp.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i);
+  if (m) { try { return decodeURIComponent(m[1].trim()); } catch { return m[1].trim(); } }
+  const seg = new URL(url).pathname.split('/').pop();
+  if (seg && seg.includes('.')) { try { return decodeURIComponent(seg); } catch { return seg; } }
+  const ct = (response.headers.get('Content-Type') || '').split(';')[0].trim();
+  const ext = { 'video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg','image/png':'png','image/gif':'gif','image/webp':'webp','audio/mpeg':'mp3','audio/ogg':'ogg','application/pdf':'pdf','application/zip':'zip' }[ct];
+  return ext ? 'file.' + ext : 'file';
+}
+
+async function fetchAsFile(url, depth = 0) {
+  const response = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36' } });
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const ct = (response.headers.get('Content-Type') || '').toLowerCase();
+  if (ct.includes('text/html')) {
+    if (depth >= 1) throw new Error('HTML_PAGE');
+    const html = await response.text();
+    const pick = (re) => { const m = html.match(re); return m ? m[1].replace(/&amp;/g, '&') : null; };
+    const media = pick(/property=["']og:video(?::url)?["'][^>]*content=["']([^"']+)["']/i)
+      || pick(/content=["']([^"']+)["'][^>]*property=["']og:video(?::url)?["']/i)
+      || pick(/name=["']twitter:player:stream["'][^>]*content=["']([^"']+)["']/i)
+      || pick(/<video[^>]+src=["']([^"']+)["']/i)
+      || pick(/property=["']og:image["'][^>]*content=["']([^"']+)["']/i);
+    if (!media) throw new Error('HTML_PAGE');
+    return fetchAsFile(new URL(media, url).href, depth + 1);
+  }
+  const buffer = await response.arrayBuffer();
+  return { buffer, fileName: nameFromResponse(response.url || url, response) };
+}
+
+// Returns [{buffer, fileName}] for any link, or throws Error('HTML_PAGE'|'HTTP xxx')
+async function downloadAnyLink(url) {
+  let host = '';
+  try { host = new URL(url).hostname; } catch { throw new Error('BAD_URL'); }
+  // Google Drive share link -> direct download
+  const drive = url.match(/drive\.google\.com\/file\/d\/([\w-]+)/);
+  if (drive) url = 'https://drive.google.com/uc?export=download&id=' + drive[1];
+  // GitHub blob -> raw
+  url = url.replace(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/blob\//, 'https://raw.githubusercontent.com/$1/');
+  if (SOCIAL_HOSTS.test(host)) {
+    const items = await cobaltResolve(url);
+    if (items && items.length) {
+      const out = [];
+      for (const it of items) {
+        const f = await fetchAsFile(it.url);
+        out.push({ buffer: f.buffer, fileName: it.fileName || f.fileName });
+      }
+      return out;
+    }
+    throw new Error('HTML_PAGE');
+  }
+  return [await fetchAsFile(url)];
+}
+
+function linkErrorText(e) {
+  if (e && e.message === 'HTML_PAGE')
+    return '❌ این لینک فایل مستقیم نیست و رسانه‌ای هم از صفحه‌اش پیدا نشد (ممکن است خصوصی یا نیازمند لاگین باشد). لینک دانلود مستقیم بفرستید.';
+  if (e && /^HTTP /.test(e.message))
+    return `❌ سرور خطای ${e.message} برگرداند. لینک ممکن است منقضی یا خصوصی باشد.`;
+  return '❌ دانلود لینک ناموفق بود. لینک مستقیم و عمومی بفرستید.';
+}
+
 async function handleBaleUrlTransfer(baleUserId, url) {
   try {
-    await sendBaleMessage(baleUserId, `🔗 در حال دانلود...\n\`${url}\``);
-
-    let response;
-    try {
-      response = await fetch(url, { redirect: 'follow' });
-    } catch (e) {
-      await sendBaleMessage(baleUserId, '❌ لینک قابل دسترسی نیست. مطمئن شوید لینک مستقیم و عمومی است.');
-      return;
+    await sendBaleMessage(baleUserId, '🔗 در حال دانلود...');
+    const files = await downloadAnyLink(url);
+    for (let f of files) {
+      let { buffer, fileName } = f;
+      let sendName = fileName;
+      if (shouldWrap(fileName)) {
+        await sendBaleMessage(baleUserId, `📦 در حال زیپ کردن \`${fileName}\`...`);
+        buffer = buildZip(buffer, fileName);
+        sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
+      }
+      const chunks = Math.ceil(buffer.byteLength / CHUNK_SIZE);
+      await sendBaleMessage(baleUserId,
+        `✅ دانلود شد: ${formatSize(buffer.byteLength)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`);
+      await sendBufferToBaleDirectly(baleUserId, buffer, sendName);
     }
-
-    if (!response.ok) {
-      await sendBaleMessage(baleUserId, `❌ سرور خطای HTTP ${response.status} برگرداند.`);
-      return;
-    }
-
-    // Detect filename
-    const disposition = response.headers.get('Content-Disposition') || '';
-    let fileName = 'file';
-    const dispMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i);
-    if (dispMatch) {
-      fileName = decodeURIComponent(dispMatch[1].trim());
-    } else {
-      const urlPath = new URL(url).pathname;
-      const urlFileName = urlPath.split('/').pop();
-      if (urlFileName && urlFileName.includes('.')) fileName = decodeURIComponent(urlFileName);
-    }
-
-    const contentLength = response.headers.get('Content-Length');
-    if (contentLength) {
-      await sendBaleMessage(baleUserId, `📦 حجم فایل: ${formatSize(parseInt(contentLength))}\n⏳ در حال پردازش...`);
-    }
-
-    let fileBuffer = await response.arrayBuffer();
-    let totalSize = fileBuffer.byteLength;
-
-    let sendName = fileName;
-    if (shouldWrap(fileName)) {
-      await sendBaleMessage(baleUserId, `📦 در حال زیپ کردن \`${fileName}\`...`);
-      fileBuffer = buildZip(fileBuffer, fileName);
-      totalSize = fileBuffer.byteLength;
-      sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
-    }
-
-    const chunks = Math.ceil(totalSize / CHUNK_SIZE);
-    await sendBaleMessage(baleUserId,
-      `✅ دانلود شد: ${formatSize(totalSize)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`
-    );
-
-    await sendBufferToBaleDirectly(baleUserId, fileBuffer, sendName);
   } catch (error) {
     console.error('Bale URL transfer error:', error);
-    await sendBaleMessage(baleUserId, '❌ خطای غیرمنتظره‌ای رخ داد.');
+    await sendBaleMessage(baleUserId, linkErrorText(error));
   }
 }
 
 // Like sendBufferToBaleInChunks but sends directly to Bale user (no Telegram feedback)
 async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
+  ({ buffer, fileName } = await wrapForBale(buffer, fileName));
   const totalSize = buffer.byteLength;
 
   if (totalSize <= CHUNK_SIZE) {
@@ -1625,7 +1686,7 @@ async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
 }
 
 async function sendBaleMessage(chatId, text) {
-  await fetch(`https://tapi.bale.ai/bot${BALE_BOT_TOKEN}/sendMessage`, {
+  await fetch(`https://tapi.bale.ai/bot${BALE_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text })
@@ -1635,7 +1696,7 @@ async function sendBaleMessage(chatId, text) {
 // ==================== Rubika API ====================
 
 async function rubikaPost(method, body) {
-  const response = await fetch(`https://botapi.rubika.ir/v3/${RUBIKA_BOT_TOKEN}/${method}`, {
+  const response = await fetch(`https://botapi.rubika.ir/v3/${RUBIKA_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
@@ -1784,58 +1845,25 @@ async function processRubikaMessage(chatId, newMessage) {
 
 async function handleRubikaUrlTransfer(rubikaId, url) {
   try {
-    await sendRubikaMessage(rubikaId, `🔗 در حال دانلود...\n${url}`);
-
-    let response;
-    try {
-      response = await fetch(url, { redirect: 'follow' });
-    } catch (e) {
-      await sendRubikaMessage(rubikaId, '❌ لینک قابل دسترسی نیست.');
-      return;
+    await sendRubikaMessage(rubikaId, '🔗 در حال دانلود...');
+    const files = await downloadAnyLink(url);
+    for (let f of files) {
+      let { buffer, fileName } = f;
+      let sendName = fileName;
+      if (shouldWrap(fileName)) {
+        buffer = buildZip(buffer, fileName);
+        sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
+        await sendRubikaMessage(rubikaId, `📦 فایل زیپ شد: ${sendName}`);
+      }
+      const chunks = Math.ceil(buffer.byteLength / CHUNK_SIZE);
+      await sendRubikaMessage(rubikaId,
+        `✅ دانلود شد: ${formatSize(buffer.byteLength)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`);
+      await sendBufferToRubikaInChunks(null, rubikaId, buffer, sendName);
+      if (chunks === 1) await sendRubikaMessage(rubikaId, '✅ فایل با موفقیت ارسال شد.');
     }
-
-    if (!response.ok) {
-      await sendRubikaMessage(rubikaId, `❌ سرور خطای HTTP ${response.status} برگرداند.`);
-      return;
-    }
-
-    const disposition = response.headers.get('Content-Disposition') || '';
-    let fileName = 'file';
-    const dispMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i);
-    if (dispMatch) {
-      fileName = decodeURIComponent(dispMatch[1].trim());
-    } else {
-      const urlPath = new URL(url).pathname;
-      const urlFileName = urlPath.split('/').pop();
-      if (urlFileName && urlFileName.includes('.')) fileName = decodeURIComponent(urlFileName);
-    }
-
-    const contentLength = response.headers.get('Content-Length');
-    if (contentLength) {
-      await sendRubikaMessage(rubikaId, `📦 حجم فایل: ${formatSize(parseInt(contentLength))}\n⏳ در حال پردازش...`);
-    }
-
-    let fileBuffer = await response.arrayBuffer();
-    let sendName = fileName;
-
-    if (shouldWrap(fileName)) {
-      fileBuffer = buildZip(fileBuffer, fileName);
-      sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
-      await sendRubikaMessage(rubikaId, `📦 فایل زیپ شد: ${sendName}`);
-    }
-
-    const totalSize = fileBuffer.byteLength;
-    const chunks = Math.ceil(totalSize / CHUNK_SIZE);
-    await sendRubikaMessage(rubikaId,
-      `✅ دانلود شد: ${formatSize(totalSize)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`
-    );
-
-    await sendBufferToRubikaInChunks(null, rubikaId, fileBuffer, sendName);
-
-    if (chunks === 1) await sendRubikaMessage(rubikaId, '✅ فایل با موفقیت ارسال شد.');
   } catch (error) {
     console.error('Rubika URL transfer error:', error);
-    await sendRubikaMessage(rubikaId, '❌ خطای غیرمنتظره‌ای رخ داد.');
+    await sendRubikaMessage(rubikaId, linkErrorText(error));
   }
 }
 
@@ -1883,11 +1911,7 @@ async function handlePhotoTransfer(senderId, baleRecipient, rubikaRecipient, pho
     const fileBuffer = await downloadFile(file.file_path);
 
     if (baleRecipient) {
-      const formData = new FormData();
-      formData.append('chat_id', baleRecipient);
-      formData.append('photo', new Blob([fileBuffer], { type: 'image/jpeg' }), 'photo.jpg');
-      const result = await balePost('sendPhoto', formData);
-      if (!result.ok) await sendTelegramMessage(senderId, null, `❌ خطای بله: ${result.description}`);
+      await sendBufferToBaleInChunks(senderId, baleRecipient, fileBuffer, 'photo.jpg', 'document');
     }
 
     if (rubikaRecipient) {
@@ -1953,58 +1977,25 @@ async function handleAudioTransfer(senderId, baleRecipient, rubikaRecipient, aud
 
 async function handleUrlTransfer(senderId, baleRecipient, rubikaRecipient, url) {
   try {
-    await sendTelegramMessage(senderId, null, `🔗 در حال دانلود از لینک...\n\`${url}\``);
-
-    let response;
-    try {
-      response = await fetch(url, { redirect: 'follow' });
-    } catch (e) {
-      await sendTelegramMessage(senderId, null, `❌ لینک قابل دسترسی نیست. مطمئن شوید لینک مستقیم و عمومی است.`);
-      return;
+    await sendTelegramMessage(senderId, null, '🔗 در حال دانلود از لینک...');
+    const files = await downloadAnyLink(url);
+    for (let f of files) {
+      let { buffer, fileName } = f;
+      let sendName = fileName;
+      if (shouldWrap(fileName)) {
+        await sendTelegramMessage(senderId, null, `📦 در حال زیپ کردن \`${fileName}\`...`);
+        buffer = buildZip(buffer, fileName);
+        sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
+      }
+      const chunks = Math.ceil(buffer.byteLength / CHUNK_SIZE);
+      await sendTelegramMessage(senderId, null,
+        `✅ دانلود شد: ${formatSize(buffer.byteLength)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`);
+      if (baleRecipient)   await sendBufferToBaleInChunks(senderId, baleRecipient, buffer, sendName, 'document');
+      if (rubikaRecipient) await sendBufferToRubikaInChunks(senderId, rubikaRecipient, buffer, sendName);
     }
-
-    if (!response.ok) {
-      await sendTelegramMessage(senderId, null, `❌ سرور خطای HTTP ${response.status} برگرداند. مطمئن شوید لینک دانلود مستقیم است.`);
-      return;
-    }
-
-    const disposition = response.headers.get('Content-Disposition') || '';
-    let fileName = 'file';
-    const dispMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';\n]+)/i);
-    if (dispMatch) {
-      fileName = decodeURIComponent(dispMatch[1].trim());
-    } else {
-      const urlPath = new URL(url).pathname;
-      const urlFileName = urlPath.split('/').pop();
-      if (urlFileName && urlFileName.includes('.')) fileName = decodeURIComponent(urlFileName);
-    }
-
-    const contentLength = response.headers.get('Content-Length');
-    if (contentLength) {
-      await sendTelegramMessage(senderId, null, `📦 حجم فایل: ${formatSize(parseInt(contentLength))}\n⏳ در حال دریافت...`);
-    }
-
-    let fileBuffer = await response.arrayBuffer();
-    let totalSize = fileBuffer.byteLength;
-
-    let sendName = fileName;
-    if (shouldWrap(fileName)) {
-      await sendTelegramMessage(senderId, null, `📦 در حال زیپ کردن \`${fileName}\`...`);
-      fileBuffer = buildZip(fileBuffer, fileName);
-      totalSize = fileBuffer.byteLength;
-      sendName = fileName.replace(/(\.[^.]+)+$/, '') + '.zip';
-    }
-
-    const chunks = Math.ceil(totalSize / CHUNK_SIZE);
-    await sendTelegramMessage(senderId, null,
-      `✅ دانلود شد: ${formatSize(totalSize)}\n📤 در حال ارسال${chunks > 1 ? ` در ${chunks} بخش` : ''}...`
-    );
-
-    if (baleRecipient)   await sendBufferToBaleInChunks(senderId, baleRecipient, fileBuffer, sendName, 'document');
-    if (rubikaRecipient) await sendBufferToRubikaInChunks(senderId, rubikaRecipient, fileBuffer, sendName);
   } catch (error) {
     console.error('Error in URL transfer:', error);
-    await sendTelegramMessage(senderId, null, '❌ خطای غیرمنتظره‌ای در پردازش لینک رخ داد.');
+    await sendTelegramMessage(senderId, null, linkErrorText(error));
   }
 }
 
@@ -2015,6 +2006,8 @@ async function handleUrlTransfer(senderId, baleRecipient, rubikaRecipient, url) 
  * Each chunk is sent as a document with a name like "filename.part1of3.ext"
  */
 async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName, mediaType) {
+  ({ buffer, fileName } = await wrapForBale(buffer, fileName));
+  mediaType = 'document';
   const totalSize = buffer.byteLength;
 
   if (totalSize <= CHUNK_SIZE) {
@@ -2091,7 +2084,7 @@ async function sendChunkToBale(recipientId, buffer, fileName, mediaType) {
 // ==================== Bale API ====================
 
 async function balePost(method, formData) {
-  const response = await fetch(`https://tapi.bale.ai/bot${BALE_BOT_TOKEN}/${method}`, {
+  const response = await fetch(`https://tapi.bale.ai/bot${BALE_TOKEN}/${method}`, {
     method: 'POST',
     body: formData
   });
@@ -2170,10 +2163,170 @@ const EXEMPT_EXTENSIONS = new Set([
 
 const CHUNK_NAME_PATTERN = /\.part\d+of\d+\./i;
 
-function shouldWrap(fileName) {
+function shouldWrap(fileName) { return false; // encrypted wrap supersedes
+  // eslint-disable-next-line no-unreachable
   if (CHUNK_NAME_PATTERN.test(fileName)) return false;
   const ext = (fileName.includes('.') ? fileName.split('.').pop() : '').toLowerCase();
   return !EXEMPT_EXTENSIONS.has(ext);
+}
+
+
+// ==================== Password ZIP (WinZip AES-256, AE-2) ====================
+// Every file sent to Bale is wrapped in an AES-256 encrypted ZIP when the
+// FILE_PASSWORD_SECRET binding is set, so the platform only sees ciphertext.
+// Standard format: opens with the password in 7-Zip / ZArchiver / WinRAR.
+const AES_SBOX = (() => {
+  const p = new Uint8Array(256), q = new Uint8Array(256), sbox = new Uint8Array(256);
+  let x = 1, y = 1;
+  do {
+    x = x ^ ((x << 1) & 0xff) ^ (x & 0x80 ? 0x1b : 0);
+    y ^= (y << 1) & 0xff; y ^= (y << 2) & 0xff; y ^= (y << 4) & 0xff;
+    y &= 0xff; if (y & 0x80) y ^= 0x09;
+    p[x] = y; q[y] = x;
+  } while (x !== 1);
+  for (let i = 0; i < 256; i++) {
+    let v = q[i] || 0;
+    let s = v;
+    for (let j = 0; j < 4; j++) { v = ((v << 1) | (v >> 7)) & 0xff; s ^= v; }
+    sbox[i] = (s ^ 0x63) & 0xff;
+  }
+  return sbox;
+})();
+
+function aes256ExpandKey(key) {
+  const Nk = 8, Nr = 14, w = new Uint8Array(16 * (Nr + 1));
+  w.set(key);
+  const rcon = [1,2,4,8,16,32,64,128,27,54,108,216,171,77];
+  for (let i = Nk; i < 4 * (Nr + 1); i++) {
+    let t0 = w[(i-1)*4], t1 = w[(i-1)*4+1], t2 = w[(i-1)*4+2], t3 = w[(i-1)*4+3];
+    if (i % Nk === 0) {
+      const a = t0;
+      t0 = AES_SBOX[t1] ^ rcon[i/Nk - 1]; t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[a];
+    } else if (i % Nk === 4) {
+      t0 = AES_SBOX[t0]; t1 = AES_SBOX[t1]; t2 = AES_SBOX[t2]; t3 = AES_SBOX[t3];
+    }
+    w[i*4]   = w[(i-Nk)*4]   ^ t0;
+    w[i*4+1] = w[(i-Nk)*4+1] ^ t1;
+    w[i*4+2] = w[(i-Nk)*4+2] ^ t2;
+    w[i*4+3] = w[(i-Nk)*4+3] ^ t3;
+  }
+  return w;
+}
+
+function aesEncryptBlock(w, block, out, outOff) {
+  const s = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) s[i] = block[i] ^ w[i];
+  const xtime = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
+  for (let round = 1; round <= 14; round++) {
+    for (let i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
+    // ShiftRows (state is column-major: s[col*4+row])
+    let t;
+    t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+    t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    if (round < 14) {
+      for (let c = 0; c < 4; c++) {
+        const i = c * 4, a0 = s[i], a1 = s[i+1], a2 = s[i+2], a3 = s[i+3];
+        const x0 = xtime(a0), x1 = xtime(a1), x2 = xtime(a2), x3 = xtime(a3);
+        s[i]   = x0 ^ (x1 ^ a1) ^ a2 ^ a3;
+        s[i+1] = a0 ^ x1 ^ (x2 ^ a2) ^ a3;
+        s[i+2] = a0 ^ a1 ^ x2 ^ (x3 ^ a3);
+        s[i+3] = (x0 ^ a0) ^ a1 ^ a2 ^ x3;
+      }
+    }
+    for (let i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
+  }
+  out.set(s, outOff);
+}
+
+// AES-CTR with WinZip's little-endian counter starting at 1
+function aesCtrCrypt(key, data) {
+  const w = aes256ExpandKey(key);
+  const out = new Uint8Array(data.length);
+  const counter = new Uint8Array(16);
+  const ks = new Uint8Array(16);
+  let n = 1;
+  for (let off = 0; off < data.length; off += 16) {
+    counter.fill(0);
+    let v = n++;
+    for (let i = 0; v > 0; i++) { counter[i] = v & 0xff; v = Math.floor(v / 256); }
+    aesEncryptBlock(w, counter, ks, 0);
+    const lim = Math.min(16, data.length - off);
+    for (let i = 0; i < lim; i++) out[off + i] = data[off + i] ^ ks[i];
+  }
+  return out;
+}
+
+async function buildEncryptedZip(fileBuffer, entryName, password) {
+  const enc = new TextEncoder();
+  const nameBytes = enc.encode(entryName);
+  const data = new Uint8Array(fileBuffer);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const derived = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt, iterations: 1000, hash: 'SHA-1' }, keyMaterial, 66 * 8));
+  const encKey = derived.slice(0, 32), macKey = derived.slice(32, 64), pwVerify = derived.slice(64, 66);
+  const cipher = aesCtrCrypt(encKey, data);
+  const hmacKey = await crypto.subtle.importKey('raw', macKey, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const auth = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, cipher)).slice(0, 10);
+
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+  const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+  const compSize = 16 + 2 + cipher.length + 10;
+  const extra = new Uint8Array(11);
+  const ev = new DataView(extra.buffer);
+  ev.setUint16(0, 0x9901, true); ev.setUint16(2, 7, true);
+  ev.setUint16(4, 2, true);              // AE-2
+  extra[6] = 0x41; extra[7] = 0x45;      // 'AE'
+  extra[8] = 3;                          // AES-256
+  ev.setUint16(9, 0, true);              // actual method: stored
+
+  const lfh = new Uint8Array(30 + nameBytes.length + extra.length);
+  const lv = new DataView(lfh.buffer);
+  lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 51, true);
+  lv.setUint16(6, 0x0801, true); lv.setUint16(8, 99, true);
+  lv.setUint16(10, dosTime, true); lv.setUint16(12, dosDate, true);
+  lv.setUint32(14, 0, true); lv.setUint32(18, compSize, true); lv.setUint32(22, data.length, true);
+  lv.setUint16(26, nameBytes.length, true); lv.setUint16(28, extra.length, true);
+  lfh.set(nameBytes, 30); lfh.set(extra, 30 + nameBytes.length);
+
+  const cdh = new Uint8Array(46 + nameBytes.length + extra.length);
+  const cv = new DataView(cdh.buffer);
+  cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 51, true); cv.setUint16(6, 51, true);
+  cv.setUint16(8, 0x0801, true); cv.setUint16(10, 99, true);
+  cv.setUint16(12, dosTime, true); cv.setUint16(14, dosDate, true);
+  cv.setUint32(16, 0, true); cv.setUint32(20, compSize, true); cv.setUint32(24, data.length, true);
+  cv.setUint16(28, nameBytes.length, true); cv.setUint16(30, extra.length, true);
+  cdh.set(nameBytes, 46); cdh.set(extra, 46 + nameBytes.length);
+
+  const cdOffset = lfh.length + compSize;
+  const eocd = new Uint8Array(22);
+  const dv = new DataView(eocd.buffer);
+  dv.setUint32(0, 0x06054b50, true);
+  dv.setUint16(8, 1, true); dv.setUint16(10, 1, true);
+  dv.setUint32(12, cdh.length, true); dv.setUint32(16, cdOffset, true);
+
+  const total = new Uint8Array(cdOffset + cdh.length + eocd.length);
+  let off = 0;
+  total.set(lfh, off); off += lfh.length;
+  total.set(salt, off); off += 16;
+  total.set(pwVerify, off); off += 2;
+  total.set(cipher, off); off += cipher.length;
+  total.set(auth, off); off += 10;
+  total.set(cdh, off); off += cdh.length;
+  total.set(eocd, off);
+  return total.buffer;
+}
+
+// Wrap for Bale: encrypted ZIP when a password is configured
+async function wrapForBale(buffer, fileName) {
+  if (!FILE_PASSWORD) return { buffer, fileName };
+  // Generic names only: Bale must not see the source link or original title.
+  // ZIP entry names are visible without the password, so keep just the extension.
+  const ext = fileName.includes('.') ? '.' + fileName.split('.').pop().toLowerCase() : '';
+  const zipped = await buildEncryptedZip(buffer, 'file' + ext, FILE_PASSWORD);
+  return { buffer: zipped, fileName: 'file.zip' };
 }
 
 // ==================== Minimal ZIP Builder ====================
