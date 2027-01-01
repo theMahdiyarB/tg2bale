@@ -2205,84 +2205,63 @@ function shouldWrap(fileName) { return false; // encrypted wrap supersedes
 // Every file sent to Bale is wrapped in an AES-256 encrypted ZIP when the
 // FILE_PASSWORD_SECRET binding is set, so the platform only sees ciphertext.
 // Standard format: opens with the password in 7-Zip / ZArchiver / WinRAR.
-const AES_SBOX = (() => {
-  const p = new Uint8Array(256), q = new Uint8Array(256), sbox = new Uint8Array(256);
+const SBOX = (() => {
+  const p = new Uint8Array(256), q = new Uint8Array(256), s = new Uint8Array(256);
   let x = 1, y = 1;
-  do {
-    x = x ^ ((x << 1) & 0xff) ^ (x & 0x80 ? 0x1b : 0);
-    y ^= (y << 1) & 0xff; y ^= (y << 2) & 0xff; y ^= (y << 4) & 0xff;
-    y &= 0xff; if (y & 0x80) y ^= 0x09;
-    p[x] = y; q[y] = x;
-  } while (x !== 1);
-  for (let i = 0; i < 256; i++) {
-    let v = q[i] || 0;
-    let s = v;
-    for (let j = 0; j < 4; j++) { v = ((v << 1) | (v >> 7)) & 0xff; s ^= v; }
-    sbox[i] = (s ^ 0x63) & 0xff;
-  }
-  return sbox;
+  do { x = x ^ ((x<<1)&0xff) ^ (x&0x80?0x1b:0); y ^= (y<<1)&0xff; y ^= (y<<2)&0xff; y ^= (y<<4)&0xff; y &= 0xff; if (y&0x80) y ^= 0x09; p[x]=y; q[y]=x; } while (x !== 1);
+  for (let i=0;i<256;i++){ let v=q[i]||0, t=v; for(let j=0;j<4;j++){ v=((v<<1)|(v>>7))&0xff; t^=v; } s[i]=(t^0x63)&0xff; }
+  return s;
 })();
-
-function aes256ExpandKey(key) {
-  const Nk = 8, Nr = 14, w = new Uint8Array(16 * (Nr + 1));
-  w.set(key);
-  const rcon = [1,2,4,8,16,32,64,128,27,54,108,216,171,77];
-  for (let i = Nk; i < 4 * (Nr + 1); i++) {
-    let t0 = w[(i-1)*4], t1 = w[(i-1)*4+1], t2 = w[(i-1)*4+2], t3 = w[(i-1)*4+3];
-    if (i % Nk === 0) {
-      const a = t0;
-      t0 = AES_SBOX[t1] ^ rcon[i/Nk - 1]; t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[a];
-    } else if (i % Nk === 4) {
-      t0 = AES_SBOX[t0]; t1 = AES_SBOX[t1]; t2 = AES_SBOX[t2]; t3 = AES_SBOX[t3];
-    }
-    w[i*4]   = w[(i-Nk)*4]   ^ t0;
-    w[i*4+1] = w[(i-Nk)*4+1] ^ t1;
-    w[i*4+2] = w[(i-Nk)*4+2] ^ t2;
-    w[i*4+3] = w[(i-Nk)*4+3] ^ t3;
+const xt = a => ((a<<1) ^ (a&0x80?0x1b:0)) & 0xff;
+const Te0=new Uint32Array(256),Te1=new Uint32Array(256),Te2=new Uint32Array(256),Te3=new Uint32Array(256);
+for (let i=0;i<256;i++){ const s=SBOX[i], x=xt(s);
+  Te0[i]=((x<<24)|(s<<16)|(s<<8)|(x^s))>>>0;
+  Te1[i]=(((x^s)<<24)|(x<<16)|(s<<8)|s)>>>0;
+  Te2[i]=((s<<24)|((x^s)<<16)|(x<<8)|s)>>>0;
+  Te3[i]=((s<<24)|(s<<16)|((x^s)<<8)|x)>>>0;
+}
+function expandKey(key){
+  const w=new Uint32Array(60);
+  for(let i=0;i<8;i++) w[i]=((key[i*4]<<24)|(key[i*4+1]<<16)|(key[i*4+2]<<8)|key[i*4+3])>>>0;
+  const rcon=[0x01000000,0x02000000,0x04000000,0x08000000,0x10000000,0x20000000,0x40000000,0x80000000,0x1b000000,0x36000000,0x6c000000,0xd8000000,0xab000000,0x4d000000];
+  const sub=v=>((SBOX[(v>>>24)&255]<<24)|(SBOX[(v>>>16)&255]<<16)|(SBOX[(v>>>8)&255]<<8)|SBOX[v&255])>>>0;
+  for(let i=8;i<60;i++){
+    let t=w[i-1];
+    if(i%8===0) t=(sub(((t<<8)|(t>>>24))>>>0) ^ rcon[i/8-1])>>>0;
+    else if(i%8===4) t=sub(t);
+    w[i]=(w[i-8]^t)>>>0;
   }
   return w;
 }
-
-function aesEncryptBlock(w, block, out, outOff) {
-  const s = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) s[i] = block[i] ^ w[i];
-  const xtime = (a) => ((a << 1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff;
-  for (let round = 1; round <= 14; round++) {
-    for (let i = 0; i < 16; i++) s[i] = AES_SBOX[s[i]];
-    // ShiftRows (state is column-major: s[col*4+row])
-    let t;
-    t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
-    t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
-    t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
-    if (round < 14) {
-      for (let c = 0; c < 4; c++) {
-        const i = c * 4, a0 = s[i], a1 = s[i+1], a2 = s[i+2], a3 = s[i+3];
-        const x0 = xtime(a0), x1 = xtime(a1), x2 = xtime(a2), x3 = xtime(a3);
-        s[i]   = x0 ^ (x1 ^ a1) ^ a2 ^ a3;
-        s[i+1] = a0 ^ x1 ^ (x2 ^ a2) ^ a3;
-        s[i+2] = a0 ^ a1 ^ x2 ^ (x3 ^ a3);
-        s[i+3] = (x0 ^ a0) ^ a1 ^ a2 ^ x3;
+function aesCtrCrypt(key,data){
+  const w=expandKey(key), out=new Uint8Array(data.length);
+  let n=1;
+  for(let off=0;off<data.length;off+=16){
+    // counter block bytes LE: byte0..3 = n, rest 0. State words big-endian per column.
+    let s0=(w[0] ^ ((n&255)<<24) ^ (((n>>>8)&255)<<16) ^ (((n>>>16)&255)<<8) ^ ((n>>>24)&255))>>>0;
+    let s1=w[1], s2=w[2], s3=w[3];
+    n++;
+    for(let r=1;r<14;r++){
+      const k=r*4;
+      const t0=(Te0[(s0>>>24)&255]^Te1[(s1>>>16)&255]^Te2[(s2>>>8)&255]^Te3[s3&255]^w[k])>>>0;
+      const t1=(Te0[(s1>>>24)&255]^Te1[(s2>>>16)&255]^Te2[(s3>>>8)&255]^Te3[s0&255]^w[k+1])>>>0;
+      const t2=(Te0[(s2>>>24)&255]^Te1[(s3>>>16)&255]^Te2[(s0>>>8)&255]^Te3[s1&255]^w[k+2])>>>0;
+      const t3=(Te0[(s3>>>24)&255]^Te1[(s0>>>16)&255]^Te2[(s1>>>8)&255]^Te3[s2&255]^w[k+3])>>>0;
+      s0=t0;s1=t1;s2=t2;s3=t3;
+    }
+    const lim=Math.min(16,data.length-off);
+    const words=[s0,s1,s2,s3];
+    for(let c=0;c<4;c++){
+      const word=words[c];
+      // final round: SubBytes+ShiftRows+AddRoundKey, byte row r of col c from word c'=(c+r)%4 byte r
+      for(let row=0;row<4;row++){
+        const idx=c*4+row; if(idx>=lim) break;
+        const src=words[(c+row)%4];
+        const b=SBOX[(src>>>(24-8*row))&255];
+        const kb=(w[56+c]>>>(24-8*row))&255;
+        out[off+idx]=data[off+idx]^b^kb;
       }
     }
-    for (let i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
-  }
-  out.set(s, outOff);
-}
-
-// AES-CTR with WinZip's little-endian counter starting at 1
-function aesCtrCrypt(key, data) {
-  const w = aes256ExpandKey(key);
-  const out = new Uint8Array(data.length);
-  const counter = new Uint8Array(16);
-  const ks = new Uint8Array(16);
-  let n = 1;
-  for (let off = 0; off < data.length; off += 16) {
-    counter.fill(0);
-    let v = n++;
-    for (let i = 0; v > 0; i++) { counter[i] = v & 0xff; v = Math.floor(v / 256); }
-    aesEncryptBlock(w, counter, ks, 0);
-    const lim = Math.min(16, data.length - off);
-    for (let i = 0; i < lim; i++) out[off + i] = data[off + i] ^ ks[i];
   }
   return out;
 }
