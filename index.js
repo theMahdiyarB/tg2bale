@@ -1307,7 +1307,7 @@ const RUBIKA_WEBHOOK = "/rubika-endpoint";
 const USER_MAPPING = (() => { try { return JSON.parse(typeof USER_MAPPING_JSON !== 'undefined' ? USER_MAPPING_JSON : '{}'); } catch { return {}; } })();
 
 const TELEGRAM_MAX_DOWNLOAD = 20 * 1024 * 1024; // Telegram hard limit: 20 MB
-const CHUNK_SIZE = 19 * 1024 * 1024;            // Each chunk sent to Bale: 19 MB
+const CHUNK_SIZE = 48 * 1024 * 1024;            // Bale accepts ~50 MB documents; stay under it
 const URL_REGEX = /https?:\/\/[^\s]+/i;
 
 // ==================== Event Listener ====================
@@ -1677,6 +1677,12 @@ async function handleBaleUrlTransfer(baleUserId, url) {
 
 // Like sendBufferToBaleInChunks but sends directly to Bale user (no Telegram feedback)
 async function sendBufferToBaleDirectly(baleUserId, buffer, fileName) {
+  if (FILE_PASSWORD && buffer.byteLength > CHUNK_SIZE) {
+    await sendEncryptedParts(buffer, fileName,
+      (b, n) => sendChunkToBale(baleUserId, b, n, 'document'),
+      t => sendBaleMessage(baleUserId, t));
+    return;
+  }
   ({ buffer, fileName } = await wrapForBale(buffer, fileName));
   const totalSize = buffer.byteLength;
 
@@ -2040,6 +2046,12 @@ async function handleUrlTransfer(senderId, baleRecipient, rubikaRecipient, url) 
  * Each chunk is sent as a document with a name like "filename.part1of3.ext"
  */
 async function sendBufferToBaleInChunks(senderId, recipientId, buffer, fileName, mediaType) {
+  if (FILE_PASSWORD && buffer.byteLength > CHUNK_SIZE) {
+    await sendEncryptedParts(buffer, fileName,
+      (b, n) => sendChunkToBale(recipientId, b, n, 'document'),
+      t => sendTelegramMessage(senderId, null, t));
+    return;
+  }
   ({ buffer, fileName } = await wrapForBale(buffer, fileName));
   mediaType = 'document';
   const totalSize = buffer.byteLength;
@@ -2339,6 +2351,25 @@ async function wrapForBale(buffer, fileName) {
   const ext = fileName.includes('.') ? '.' + fileName.split('.').pop().toLowerCase() : '';
   const zipped = await buildEncryptedZip(buffer, 'file' + ext, FILE_PASSWORD);
   return { buffer: zipped, fileName: 'file.zip' };
+}
+
+
+// Files over the Bale size limit: encrypt each part as its own password ZIP
+// (split-zip naming does not open reliably in phone archivers). The user
+// unzips every file.partN.zip, then joins file.001, file.002, ... in order.
+async function sendEncryptedParts(buffer, fileName, sendOne, notify) {
+  const ext = fileName.includes('.') ? '.' + fileName.split('.').pop().toLowerCase() : '';
+  const total = Math.ceil(buffer.byteLength / CHUNK_SIZE);
+  for (let i = 0; i < total; i++) {
+    const part = buffer.slice(i * CHUNK_SIZE, Math.min((i + 1) * CHUNK_SIZE, buffer.byteLength));
+    const inner = `file${ext}.${String(i + 1).padStart(3, '0')}`;
+    const zipped = await buildEncryptedZip(part, inner, FILE_PASSWORD);
+    await notify(`📤 ارسال بخش ${i + 1} از ${total}...`);
+    const ok = await sendOne(zipped, `file.part${i + 1}of${total}.zip`);
+    if (!ok) { await notify(`❌ ارسال بخش ${i + 1} از ${total} ناموفق بود.`); return false; }
+  }
+  await notify(`✅ همه ${total} بخش ارسال شدند!\nℹ️ هر بخش را با رمز استخراج کنید، بعد در ZArchiver فایل‌های file${ext}.001 به بعد را به ترتیب به هم بچسبانید (Join).`);
+  return true;
 }
 
 // ==================== Minimal ZIP Builder ====================
